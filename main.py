@@ -233,6 +233,7 @@ class TvpSite(Site):
     def __init__(self, base='https://www.api.v3.tvp.pl/', *args, count=None, verify_ssl=False, **kwargs):
         super().__init__(base, *args, verify_ssl=verify_ssl, **kwargs)
         self.count = count
+        self._live_ids = None
         self.dT = timedelta(minutes=5)  # time epsilon (extend filter time range)
 
     def listing(self, parent_id, *, dump='json', direct=True, **kwargs):
@@ -271,53 +272,83 @@ class TvpSite(Site):
                          params={'dump': dump, 'object_id': object_id, **kwargs})
 
     def stations(self):
-        return self.jget('https://tvpstream.tvp.pl/api/tvp-stream/program-tv/stations').get('data') or ()
+        """Live channels from vod.tvp.pl, as old tvp-stream items (`code` is tokenizer video id)."""
+        data = self.jget('https://vod.tvp.pl/api/products/lives', params={
+            'lang': 'PL',
+            'platform': 'BROWSER',
+            'maxResults': 100,
+        })
+        stations = []
+        for item in data.get('items') or ():
+            # ponytail: channels without `externalUid` are DRM-only (Widevine), skipped
+            if not item.get('externalUid'):
+                continue
+            images = (item.get('logoImages') or {}).get('1x1') or (item.get('images') or {}).get('16x9') or ()
+            stations.append({
+                'id': item['id'],
+                'name': item['title'],
+                'code': item['externalUid'],
+                'image_square': [{'url': 'https:' + img['url']} for img in images[:1]],
+            })
+        self._live_ids = {st['code']: st['id'] for st in stations}
+        return stations
 
-    def station_epg(self, station_code, date=None, **kwargs):
-        if date is None:
-            date = datetime.now()
-        if not isinstance(date, str):
-            date = f'{date:%Y-%m-%d}'
-        return self.jget('https://tvpstream.tvp.pl/api/tvp-stream/program-tv/index', params={
-            'station_code': station_code,
-            'date': date,
-            **kwargs,
-        }).get('data') or ()
+    def live_id(self, station_code):
+        """Return vod.tvp.pl live product id for station code (tokenizer video id)."""
+        if self._live_ids is None:
+            self._live_ids = {st['code']: st['id'] for st in self.stations()}
+        return self._live_ids.get(station_code)
 
-    def station_full_epg(self, station_code, date=None, **kwargs):
-        epg = ChannelEpg(self.station_epg(station_code, date))
-        with self.concurrent() as con:
-            for prog in epg:
-                con.occurrence(prog.id)
-        # EPG `occurrence` sometime lay about start and end date
-        # (SKIP occurrence OVERRIDE)    epg = ChannelEpg(ChannelProgram(data['data']) for data in con)
-        epg = ChannelEpg(
-            ChannelProgram({**occ['data'], 'date_start': prog['date_start'], 'date_end': prog['date_end']})
-            for prog, occ in zip(epg, con))
+    def programmes(self, station_codes, since, till):
+        """EPG (old tvp-stream shape) for stations in time range, programmes overlapping `since` are included."""
+        codes = {self.live_id(code): code for code in station_codes}
+        fmt = '%Y-%m-%dT%H:%M%z'
+        params = [('lang', 'PL'), ('platform', 'BROWSER'),
+                  ('since', since.astimezone().strftime(fmt)), ('till', till.astimezone().strftime(fmt)),
+                  *(('liveId[]', lid) for lid in codes if lid)]
+        epg = []
+        for item in self.jget('https://vod.tvp.pl/api/products/lives/programmes', params=params) or ():
+            images = (item.get('artworks') or {}).get('16x9') or (item.get('images') or {}).get('16x9') or ()
+            epg.append({
+                'id': item['id'],
+                'record_id': item.get('programRecordingId'),
+                'station_code': codes.get((item.get('live') or {}).get('id')),
+                'title': item.get('title') or '',
+                'description': item.get('lead') or '',
+                'description_long': item.get('description') or '',
+                'date_start': int(datetime.fromisoformat(item['since']).timestamp() * 1000),
+                'date_end': int(datetime.fromisoformat(item['till']).timestamp() * 1000),
+                'catchup': item.get('timeshiftAvailable', True),
+                'program': {
+                    'title': item.get('title') or '',
+                    'image': [{'url': 'https:' + img['url']} for img in images[:1]],
+                },
+            })
         return epg
 
-    def station_program(self, station_code, record_id):
-        return self.jget('https://tvpstream.tvp.pl/api/tvp-stream/stream/data', params={
-            'station_code': station_code,
-            'record_id': record_id,
-        })
+    def station_epg(self, station_code, date=None):
+        """EPG for station for single day, `date` could be datetime or str (YYYY-MM-DD or YYYYMMDD...)."""
+        if date is None:
+            date = datetime.now()
+        if isinstance(date, str):
+            date = datetime.strptime(re.sub(r'\D', '', date)[:8], '%Y%m%d')
+        since = datetime(date.year, date.month, date.day)
+        return self.programmes([station_code], since, since + timedelta(days=1))
 
-    def occurrence(self, id, *, device=None, **kwargs):
-        # Used in EPG
-        # device='android'
-        if device is not None:
-            kwargs['device'] = device
-        return self.jget('https://tvpstream.tvp.pl/api/tvp-stream/program-tv/occurrence', params={'id': id, **kwargs})
+    def station_full_epg(self, station_code, date=None):
+        return ChannelEpg(self.station_epg(station_code, date))
 
     def station_streams(self, station_code, record_id):
-        data = self.station_program(station_code=station_code, record_id=record_id)
-        url = data.get('data', {}).get('stream_url')
-
-        redir = self.jget(url)
-        formats = redir.get('formats')
-        mimetype = redir.get('mimeType')
-
-        return formats, mimetype
+        """Catch-up streams of programme recording `record_id` (EPG `programRecordingId`)."""
+        data = self.jget(f'https://vod.tvp.pl/api/products/{record_id}/videos/playlist', params={
+            'platform': 'BROWSER',
+            'videoType': 'CATCHUP',
+        })
+        mimes = {'HLS': 'application/x-mpegurl', 'DASH': 'application/dash+xml'}
+        formats = [{'mimeType': mimes[kind], 'url': src['src'], 'totalBitrate': 0}
+                   for kind, sources in (data.get('sources') or {}).items() if kind in mimes for src in sources[:1]]
+        mimetype = next((f['mimeType'] for f in formats if f['mimeType'] == mimes['HLS']), None)
+        return formats, mimetype or (formats[0]['mimeType'] if formats else None)
 
     def blackburst(self, parent_id, *, dump='json', direct=False, type='video', nocount=1, copy=False,
                    filterx={'playable': True}, order='release_date_long,-1', release_date=None, **kwargs):
@@ -344,24 +375,13 @@ class TvpSite(Site):
         return data
 
     def vod_search_data(self, query, s_type):
-        if s_type == 'movie':
-            return self.jget('https://vod.tvp.pl/api/products/vods/search/VOD', params={
-                'lang': 'pl',
-                'platform': 'BROWSER',
-                'keyword': query
-            })
-        if s_type == 'serial':
-            return self.jget('https://vod.tvp.pl/api/products/vods/search/SERIAL', params={
-                'lang': 'pl',
-                'platform': 'BROWSER',
-                'keyword': query
-            })
-        if s_type == 'episode':
-            return self.jget('https://vod.tvp.pl/api/products/vods/search/EPISODE', params={
-                'lang': 'pl',
-                'platform': 'BROWSER',
-                'keyword': query
-            })
+        """Search vod.tvp.pl, `s_type`: movie, serial, episode or all (movies and serials, like vod.tvp.pl)."""
+        kind = {'movie': 'VOD', 'serial': 'SERIAL', 'episode': 'EPISODE', 'all': 'VOD_SERIAL'}[s_type]
+        return self.jget(f'https://vod.tvp.pl/api/products/vods/search/{kind}', params={
+            'lang': 'pl',
+            'platform': 'BROWSER',
+            'keyword': query
+        })
 
 
 class TvpPlugin(Plugin):
@@ -641,23 +661,11 @@ class TvpPlugin(Plugin):
         if epg:
             if now is None:
                 now = datetime.now()
-            with self.site.concurrent() as con:
-                for item in stations:
-                    code = item.get('code')
-                    if code:
-                        con[code].station_epg(code, date=now)
-            epgs = {code: ChannelEpg(epg) for code, epg in con.items()}
-            with self.site.concurrent() as con:
-                for prog in epgs.values():
-                    cur = prog.current
-                    if cur:
-                        con[cur.id].occurrence(cur.id)
-            for prog in epgs.values():
-                cur = prog.current
-                if cur:
-                    if cur.get('data'):
-                        prog._current = ChannelProgram(
-                            {**con[cur.id]['data'], 'date_start': cur['date_start'], 'date_end': cur['date_end']})
+            # current and next programmes only, all stations in one request
+            progs = {}
+            for prog in self.site.programmes([item['code'] for item in stations], now, now + timedelta(hours=3)):
+                progs.setdefault(prog['station_code'], []).append(prog)
+            epgs = {code: ChannelEpg(items, now=now) for code, items in progs.items()}
         for item in stations:
             image = self._item_image(item, preferred='image_square')
             name, code = item['name'], item.get('code', '')
@@ -735,7 +743,7 @@ class TvpPlugin(Plugin):
     def tv_stations(self):
         """TV channel list."""
         with self.directory() as kdir:
-            for item in self.site.jget('https://tvpstream.tvp.pl/api/tvp-stream/program-tv/stations')['data']:
+            for item in self.site.stations():
                 image = self._item_image(item, preferred='image_square')
                 name, code = item['name'], item.get('code', '')
                 kdir.play(f'{name} [COLOR gray][{code}][/COLOR]', call(self.station, code), image=image)
@@ -835,8 +843,9 @@ class TvpPlugin(Plugin):
         now_msec = int(datetime.now().timestamp() * 1000)  # TODO handle timezone
         with self.directory() as kdir:
             for prog in self.site.station_full_epg(code, date):
-                archive = prog['date_start'] < now_msec
-                if archive or future:
+                past = prog['date_start'] < now_msec
+                archive = past and prog['catchup']
+                if past or future:
                     pid = prog['record_id']
                     eprog = prog.get('program', {})
                     img = self._item_image(eprog, eprog.get('cycle'))
@@ -861,37 +870,12 @@ class TvpPlugin(Plugin):
         epg = self.site.station_epg(code, target_date)
 
         for e in epg:
-            if timestamp == e['date_start']:
+            if e['date_start'] <= timestamp < e['date_end']:
                 pid = e.get('record_id')
                 streams, mimetype = self.site.station_streams(station_code=code, record_id=pid)
                 if streams:
                     stream = self.get_stream_of_type(streams, mimetype=mimetype, catchup=True)
                     self._play(stream)
-
-    def _epg_item(self, kdir, item, *, code=None, now=None):
-        if now is None:
-            now = datetime.now()
-        if type(item) is ChannelProgram:
-            prog = item
-        else:
-            prog = ChannelProgram(item)
-        if code is None:
-            code = prog['station_code']
-        pid = prog['record_id']
-        eprog = prog.get('program', {})
-        img = self._item_image(eprog, eprog.get('cycle'))
-        if now.date() == prog.start.date():
-            title = f'[{prog.times}] {prog.title}'
-            short = f'[B]{prog.title}[/B][CR]{prog.outline}'
-        else:
-            title = f'[{prog.start:%Y-%m-%d}] {prog.title}'
-            short = f'[B]{prog.title}[/B][CR]{prog.start:%Y-%m-%d %H:%M} - {prog.end:%H:%M}[CR]{prog.outline}'
-        info = {
-            'outline': prog.outline,
-            'plotoutline': short,
-            'plot': prog.descr,
-        }
-        kdir.play(title, call(self.play_program, code=code, prog=pid), image=img, info=info)
 
     @entry(path='/station-program/<code>/<date>')
     def station_program(self, code, date, *, future=True):
@@ -907,31 +891,27 @@ class TvpPlugin(Plugin):
             self._play(stream)
 
     def station(self, code: PathArg, pvr=''):
-        date = datetime.today()
-        program = self.site.jget('https://tvpstream.tvp.pl/api/tvp-stream/program-tv/index',
-                                 params={'station_code': code, 'date': date}).get('data')
-        if program:
-            timestamp = int(datetime.now().timestamp())
-            # jeśli brakuje epg dla programu -- ustawia "domyślne" wartości dla p_begin i p_end = -30min / +180min
-            p_begin = (datetime.now() - timedelta(minutes=30)).timestamp()
-            p_end = (datetime.now() + timedelta(minutes=180)).timestamp()
-            # w innym wypadku bierze dane z epg
-            for p in program:
-                if p['date_start'] / 1000 <= timestamp <= p['date_end'] / 1000:
-                    p_begin = p['date_start'] / 1000
-                    p_end = p['date_end'] / 1000
+        # jeśli brakuje epg dla programu -- ustawia "domyślne" wartości dla p_begin i p_end = -30min / +180min
+        p_begin = (datetime.now() - timedelta(minutes=30)).timestamp()
+        p_end = (datetime.now() + timedelta(minutes=180)).timestamp()
+        # w innym wypadku bierze dane z epg
+        now = datetime.now()
+        current = ChannelEpg(self.site.programmes([code], now, now + timedelta(minutes=1)), now=now).current
+        if current:
+            p_begin, p_end = current.start.timestamp(), current.end.timestamp()
 
-        data = self.site.jget('https://tvpstream.tvp.pl/api/tvp-stream/stream/data',
-                              params={'station_code': code}).get('data')
-        if data:
-            redir = self.site.jget(data['stream_url'])
-            formats_all = redir.get('formats')
+        # `code` is tokenizer video id (vod.tvp.pl `externalUid`)
+        redir = self.site.jget(f'https://api.tvp.pl/tokenizer/token/{code}', params={'live': 'true', 'time_shift': 'true'})
+        if redir.get('status') == 'OK':
+            formats_all = redir.get('formats') or ()
             formats = [s for s in formats_all if 'video/' not in s['mimeType']]
             mimetype = redir.get('mimeType')
 
             stream = self.get_stream_of_type(formats or (), begin=p_begin, end=p_end, mimetype=mimetype,
                                              live=True, catchup=False)
             self._play(stream, is_live=True)
+        else:
+            self.play_failed()
 
     def _play(self, stream, is_live=None, resume_time=None, total_time=None):
         log(f'PLAY {stream!r}')
@@ -1504,36 +1484,16 @@ class TvpPlugin(Plugin):
 
     @search.folder
     def search_bestresults(self, query):
-        def details(con, item):
-            itype = item.get('type')
-            if itype == 'OCCURRENCE':
-                return con.occurrence(item['id'])
-            else:
-                return con.details(item['id'])
-
-        now = datetime.now()
-        url = (f'https://sport.tvp.pl/api/tvp-stream/search?query={query}'
-               '&scope=bestresults&page=1&limit=&device=android')
+        """Search movies and serials in vod.tvp.pl (old tvp-stream search is dead)."""
         with self.directory() as kdir:
-            items = self.site.jget(url).get('data', {}).get('occurrenceitem', ())
-            with self.site.concurrent() as con:
-                indexes = [details(con, item) for item in items if 'id' in item]
-            # items = [{**con[i], **{'FOUND': found}} for i, found in zip(indexes, items)]
-            for index, found in zip(indexes, items):
-                itype = found.get('type')
-                if itype == 'OCCURRENCE':
-                    self._epg_item(kdir, con[index]['data'], now=now)
-                else:
-                    item = con[index]
-                    item['FOUND'] = found
-                    cycle = found.get('program', {}).get('cycle', {})
-                    if cycle and cycle.get('title'):
-                        item['SERIES'] = {
-                            'id': item['parents'][0],
-                            'title': cycle['title'],
-                            'image_logo': cycle.get('image_logo'),
-                        }
-                    self._item(kdir, item)
+            for item in self.site.vod_search_data(query, 'all').get('items') or ():
+                info = {
+                    'title': item['title'],
+                    'plot': item.get('lead')
+                }
+                art = {'fanart': image_source(item, '16x9')[0], 'poster': image_source(item, '3x4')[0]}
+                target = self.vod_serial_results if item.get('type') == 'SERIAL' else self.vod_results
+                kdir.menu(item['title'], call(target, item['id']), descr=item.get('lead'), info=info, art=art)
 
     def vod_search_folder(self, query):
         with self.directory() as kdir:
