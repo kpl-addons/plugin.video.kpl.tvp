@@ -1254,8 +1254,8 @@ class TvpPlugin(Plugin):
 
         if 'video_id' in data:
             id = data['video_id']
-        url = f'https://www.tvp.pl/shared/cdn/tokenizer_v2.php?object_id={id}'
-        resp = self.site.jget(url)
+        # The legacy tokenizer endpoint returns HTML (404) for TVP Sport events.
+        resp = self.site.jget(f'https://api.tvp.pl/tokenizer/token/{id}') if not vod else None
         stream_url = ''
         if vod:
             if paid:
@@ -1360,7 +1360,7 @@ class TvpPlugin(Plugin):
                 if 'formats' in resp:
                     stream = self.get_stream_of_type(resp['formats'], mimetype=resp['mimeType'], catchup=False,
                                                      live=False)
-                    if stream_url:
+                    if stream and stream.url:
                         if (stream.mime == 'application/x-mpegurl' and 'end' in stream.url.query
                                 and '.m3u8' in str(stream.url) and not self.site.head(stream.url).ok):
                             log(f'Remove `end` from {url!r}')
